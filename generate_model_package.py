@@ -8,8 +8,8 @@ Detection adapter schema versions:
 
     v1 — flat alert_labels + alert_category/alert_severity
     v2 — per-label alert_rules (presence/absence) with optional default_alert
-    v3 — typed alert_rules (zones, dwell, gathering, temporal, speed_violation)
-         + OC-SORT tracker
+    v3 — typed alert_rules (zones, dwell, gathering, temporal, speed_violation,
+         lone_worker) + OC-SORT tracker
 
 Pseudo-models (--task-type, no ONNX, adapter.yaml only):
 
@@ -73,6 +73,9 @@ V3_RULE_FIELDS = {
     "zone_duration":          ["zone_id", "person_label", "duration_seconds"],
     "zone_absence":           ["zone_id", "absent_label", "guard_label"],
     "gathering":              ["min_count", "duration_seconds"],
+    # whole-frame occupancy: fires when exactly one worker (buddy-system violation).
+    # duration_seconds is optional (asked separately), so no required type-fields here.
+    "lone_worker":            [],
     "speed_violation":        ["label", "speed_threshold"],
     # cross-model scene rules — valid only inside a task_type=scene adapter
     "suspended_load":         ["load_label", "person_label", "duration_seconds"],
@@ -84,7 +87,7 @@ V3_RULE_FIELDS = {
 }
 # rule types that need a `label` field drawn from the model's labels list
 V3_LABEL_REQUIRED   = {"presence", "absence", "absence_unconditional",
-                       "temporal_presence", "gathering", "speed_violation",
+                       "temporal_presence", "gathering", "speed_violation", "lone_worker",
                        "keypoint_zone_violation", "handrail_contact", "stair_descent_violation"}
 # rule types that require tracker.enabled: true
 V3_TRACKER_RULES    = {"zone_duration", "gathering", "speed_violation",
@@ -323,6 +326,13 @@ def _one_rule_v3(labels: list[str], index: int, pose_mode: bool = False) -> dict
         rule["cluster_eps"]         = ask_float("cluster_eps (image-space distance)", default=0.0625)
         rule["grace_seconds"]       = ask_float("grace_seconds", default=1.0)
         rule["group_match_jaccard"] = ask_float("group_match_jaccard", default=0.4)
+
+    if rtype == "lone_worker":
+        print(ok("    Fires when EXACTLY ONE worker is in frame (buddy-system violation)."))
+        print(ok("    Whole-frame count — no zone, no tracker. Zero workers is not a violation."))
+        dur = ask_float("duration_seconds (0 = alert immediately; >0 debounces brief mis-counts)", default=0.0)
+        if dur > 0:
+            rule["duration_seconds"] = dur
 
     if rtype == "speed_violation":
         rule["min_track_frames"] = ask_int("min_track_frames (samples before judging speed)", default=2)
