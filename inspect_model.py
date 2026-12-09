@@ -75,7 +75,14 @@ def extract_metadata(model: onnx.ModelProto) -> dict[str, str]:
 
 def _normalize_labels_object(value: object) -> list[str]:
     if isinstance(value, dict):
-        ordered_items = sorted(value.items(), key=lambda item: str(item[0]))
+        # Class ids are numbers: sort 0, 1, 2, ..., 10, never as text (0, 1, 10, 11, ..., 2),
+        # which scrambles every model with more than 10 classes.
+        def _class_id(item):
+            try:
+                return (0, int(item[0]), "")
+            except (TypeError, ValueError):
+                return (1, 0, str(item[0]))
+        ordered_items = sorted(value.items(), key=_class_id)
         return [str(label).strip() for _, label in ordered_items if str(label).strip()]
     if isinstance(value, (list, tuple)):
         return [str(label).strip() for label in value if str(label).strip()]

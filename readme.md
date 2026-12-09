@@ -92,9 +92,32 @@ python3 inspect_model.py --help
 
 ---
 
-### `generate_model_package.py` — Full wizard (adapter v2)
+### `generate_model_package.py` — Full wizard (adapter v1, v2 or v3)
 
-Interactive wizard that generates `config.pbtxt` + `adapter.yaml` (schema v2). Produces richer alert configurations including per-label rules with modes (`presence`, `absence`, `absence_unconditional`), guard labels, cooldowns, and custom messages.
+Interactive wizard that generates `config.pbtxt` + `adapter.yaml`.
+Schema v3 (the default) supports every rule type the vision-stack worker runs; schema v2 gives per-label rules with modes (`presence`, `absence`, `absence_unconditional`).
+`--task-type pose` builds a pose-model adapter, and `--task-type scene` / `image_quality` build adapter-only pseudo-models.
+
+**Schema v3 rule types** (mirror `V3_RULE_TYPES` in vision-stack `savant_worker.py`):
+
+| Rule type | Model | What it does |
+|---|---|---|
+| `presence`, `absence`, `absence_unconditional`, `temporal_presence` | detection | a class is seen / missing |
+| `zone_violation` | detection | a class is inside a zone; `anchor` foot / center / overlap; label may be a list |
+| `zone_duration`, `zone_absence` | detection | dwell in a zone / guard without the other class |
+| `lone_worker` | detection | exactly one worker; optional `zone_id` (lone worker at height) |
+| `gathering` | detection | N tracked people together for N seconds |
+| `speed_violation` | detection | needs camera calibration |
+| `line_crossing` | detection | vehicle logbook Gate Line (writes Passages, not alerts) |
+| `ppe_on_person` | detection (person model) | runs a PPE model (`ppe_model`) on each person's head or torso crop; 3 of 5 frames |
+| `object_fallen` | detection | a tracked object (traffic cone) lying on its side |
+| `keypoint_zone_violation`, `handrail_contact`, `stair_descent_violation` | pose | keypoint rules |
+| `posture` | pose | sitting / lying for N seconds |
+| `fall_detection` | pose | horizontal long enough to be a fall, until upright again |
+| `suspended_load`, `line_of_fire` | scene | cross-model rules |
+
+Every v3 rule can also get an optional `episode` block (`open_hits`, `open_window`, `gap_seconds`) to tune how alerts open and close.
+Full field reference: vision-stack `docs/adapter-yaml-guide.md`.
 
 **Always interactive — requires a terminal.**
 

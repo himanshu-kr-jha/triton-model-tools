@@ -84,19 +84,39 @@ V3_RULE_FIELDS = {
     "keypoint_zone_violation": ["zone_id", "keypoint_indices"],
     "handrail_contact":        ["zone_id", "keypoint_indices", "contact_buffer_frames"],
     "stair_descent_violation": ["zone_id", "safe_facing_angle_deg"],
+    # Gate Line crossing (vehicle logbook): a 3-point line zone, the class to count
+    "line_crossing":          ["zone_id", "subject_label"],
+    # NTPC person-centred rules (vision-stack safety_rules.py, 2026-12)
+    # per tracked person: a PPE model run on a crop of the head or torso
+    "ppe_on_person":          ["person_label", "ppe_model", "violation_label", "region"],
+    # pose only: sitting / lying for N seconds, and fall
+    "posture":                ["posture", "duration_seconds"],
+    "fall_detection":         [],
+    # a tracked object (traffic cone) lying on its side
+    "object_fallen":          [],
 }
 # rule types that need a `label` field drawn from the model's labels list
 V3_LABEL_REQUIRED   = {"presence", "absence", "absence_unconditional",
                        "temporal_presence", "gathering", "speed_violation", "lone_worker",
-                       "keypoint_zone_violation", "handrail_contact", "stair_descent_violation"}
+                       "keypoint_zone_violation", "handrail_contact", "stair_descent_violation",
+                       "posture", "fall_detection", "object_fallen"}
 # rule types that require tracker.enabled: true
 V3_TRACKER_RULES    = {"zone_duration", "gathering", "speed_violation",
                        "suspended_load", "line_of_fire",
-                       "keypoint_zone_violation", "handrail_contact", "stair_descent_violation"}
+                       "keypoint_zone_violation", "handrail_contact", "stair_descent_violation",
+                       "line_crossing", "ppe_on_person", "posture", "fall_detection", "object_fallen"}
 # scene-only rule types (operate on merged cross-model detections, not this model's)
 V3_SCENE_RULE_TYPES = {"suspended_load", "line_of_fire"}
 # pose-only rule types (require task_type=pose with yolo_pose decoder)
-V3_POSE_RULE_TYPES  = {"keypoint_zone_violation", "handrail_contact", "stair_descent_violation"}
+V3_POSE_RULE_TYPES  = {"keypoint_zone_violation", "handrail_contact", "stair_descent_violation",
+                       "posture", "fall_detection"}
+# rule types whose label field may be a list (match any of several classes)
+V3_LABEL_LIST_RULES = {"zone_violation", "lone_worker", "object_fallen"}
+# where a box must be to count as inside a zone (zone_violation, lone_worker, posture, ...)
+ZONE_ANCHORS        = ["foot", "center", "overlap"]
+PPE_REGIONS         = ["head", "torso"]
+POSTURES            = ["sitting", "lying"]
+COLOR_CHECKS        = ["orange_red", "none"]
 # rule types selectable for a single detection model (scene/pose rules live in their own adapters)
 V3_DETECTION_RULE_TYPES = [t for t in V3_RULE_FIELDS if t not in V3_SCENE_RULE_TYPES | V3_POSE_RULE_TYPES]
 # rule types selectable inside a pose adapter
@@ -177,6 +197,43 @@ def ask_labels(detected: list[str]) -> list[str]:
     if not raw: return detected
     ls = [l.strip() for l in raw.split(",") if l.strip()]
     return ls if ls else (print("  ✗ Keeping auto-detected.") or detected)
+
+
+def ask_label_or_list(prompt: str, labels: list[str], default: str) -> str | list[str]:
+    """One label, or several comma-separated (any of them matches), or 'all'."""
+    while True:
+        raw = input(f"  {prompt} (one label, comma-separated list, or 'all') [{default}]: ").strip() or default
+        chosen = labels[:] if raw == "all" else [x.strip() for x in raw.split(",") if x.strip()]
+        bad = [x for x in chosen if x not in labels]
+        if bad:
+            print(f"  ✗ Not in labels: {', '.join(bad)}"); continue
+        if not chosen:
+            print("  ✗ Required."); continue
+        return chosen[0] if len(chosen) == 1 else chosen
+
+
+def ask_zone_anchor(rule: dict) -> None:
+    """anchor (+ min_overlap) for a rule that tests boxes against a zone."""
+    print(ok("    anchor: foot = feet in zone (ground level, default)  center = box centre "
+             "(people at height)  overlap = share of the box inside the zone (objects)"))
+    anchor = ask("anchor", default="foot", choices=ZONE_ANCHORS)
+    if anchor != "foot":
+        rule["anchor"] = anchor
+    if anchor == "overlap":
+        rule["min_overlap"] = ask_float("min_overlap (fraction of the box inside the zone)", default=0.15)
+
+
+def ask_episode(rule: dict) -> None:
+    """Optional episode block: how alerts open and close (vision-stack episodes.py)."""
+    if not ask_bool("Customise alert grouping (episode: open_hits / open_window / gap_seconds)?", default=False):
+        return
+    hits = ask_int("open_hits (frames the condition must hold ...)", default=3)
+    window = ask_int("open_window (... out of the last N frames)", default=max(5, hits))
+    if window < hits:
+        print(warn(f"  ⚠ open_window raised to {hits} (must be at least open_hits)."))
+        window = hits
+    rule["episode"] = {"open_hits": hits, "open_window": window,
+                       "gap_seconds": ask_float("gap_seconds (no candidate this long closes the alert)", default=60.0)}
 
 
 def ask_triplet(prompt: str, default: str) -> list[float]:
@@ -297,19 +354,38 @@ def _one_rule_v3(labels: list[str], index: int, pose_mode: bool = False) -> dict
     rule: dict = {"rule_id": rule_id, "type": rtype}
 
     if rtype in V3_LABEL_REQUIRED:
-        rule["label"] = ask("label (detection class)", default=labels[0], choices=labels)
+        if rtype in V3_LABEL_LIST_RULES:
+            rule["label"] = ask_label_or_list("label (detection class)", labels, labels[0])
+        else:
+            rule["label"] = ask("label (detection class)", default=labels[0], choices=labels)
 
     for field in V3_RULE_FIELDS[rtype]:
         if field == "zone_id":
             rule[field] = ask_slug("zone_id (must match a zone drawn in the dashboard)")
-        elif field in ("person_label", "absent_label", "guard_label"):
-            rule[field] = ask(field, default=labels[0], choices=labels)
+        elif field == "person_label" and rtype in V3_LABEL_LIST_RULES:
+            rule[field] = ask_label_or_list(field, labels, "person" if "person" in labels else labels[0])
+        elif field in ("person_label", "absent_label", "guard_label", "subject_label"):
+            default = "person" if field == "person_label" and "person" in labels else labels[0]
+            rule[field] = ask(field, default=default, choices=labels)
+        elif field == "ppe_model":
+            print(ok("    The PPE model runs on each person's crop; it must be uploaded to Triton,"))
+            print(ok("    but need not be assigned to the camera."))
+            rule[field] = ask("ppe_model (Triton model name of the PPE / harness model)", default="PPE")
+        elif field == "violation_label":
+            rule[field] = ask("violation_label (a class of ppe_model, e.g. no_helmet, no_vest, no_harness)",
+                              default="no_helmet")
+        elif field == "region":
+            print(ok("    head = top 40% of the person (helmet)   torso = 20-80% of the height (vest, harness)"))
+            rule[field] = ask("region", default="head", choices=PPE_REGIONS)
+        elif field == "posture":
+            rule[field] = ask("posture", default="sitting", choices=POSTURES)
         elif field == "min_consecutive_frames":
             rule[field] = ask_int("min_consecutive_frames", default=3)
         elif field == "min_count":
             rule[field] = ask_int("min_count (people in cluster)", default=4)
         elif field == "duration_seconds":
-            rule[field] = ask_float("duration_seconds", default=15.0)
+            default = {"sitting": 3.0, "lying": 1.0}.get(rule.get("posture"), 15.0)
+            rule[field] = ask_float("duration_seconds", default=default)
         elif field == "speed_threshold":
             rule[field] = ask_float("speed_threshold (world units/sec, e.g. 8.0 ≈ 8 m/s)", default=8.0)
         elif field == "keypoint_indices":
@@ -328,11 +404,57 @@ def _one_rule_v3(labels: list[str], index: int, pose_mode: bool = False) -> dict
         rule["group_match_jaccard"] = ask_float("group_match_jaccard", default=0.4)
 
     if rtype == "lone_worker":
-        print(ok("    Fires when EXACTLY ONE worker is in frame (buddy-system violation)."))
-        print(ok("    Whole-frame count — no zone, no tracker. Zero workers is not a violation."))
+        print(ok("    Fires when EXACTLY ONE worker is counted (buddy-system violation)."))
+        print(ok("    Whole frame by default; with a zone_id only workers inside it count (lone worker at height)."))
+        print(ok("    No tracker needed. Zero workers is not a violation."))
+        zone = input("  zone_id (Enter = whole frame): ").strip()
+        if zone:
+            rule["zone_id"] = zone
+            ask_zone_anchor(rule)
         dur = ask_float("duration_seconds (0 = alert immediately; >0 debounces brief mis-counts)", default=0.0)
         if dur > 0:
             rule["duration_seconds"] = dur
+
+    if rtype == "zone_violation":
+        ask_zone_anchor(rule)
+
+    if rtype == "ppe_on_person":
+        compliant = ask_optional("compliant_label (e.g. helmet; the more confident of the two wins)")
+        if compliant:
+            rule["compliant_label"] = compliant
+        rule["confidence_threshold"] = ask_float("confidence_threshold for the person boxes", default=0.40)
+        rule["ppe_confidence"] = ask_float("ppe_confidence (minimum score of a PPE box on the crop)", default=0.20)
+        rule["window"] = ask_int("window (frames remembered per person)", default=5)
+        rule["required"] = ask_int("required (violations in the window to alert)", default=3)
+        rule["max_people"] = ask_int("max_people (largest persons cropped per frame)", default=10)
+        print(warn("  ⚠ Each person adds one PPE inference per frame; rules sharing ppe_model + region share it."))
+
+    if rtype == "posture":
+        rule["recovery_seconds"] = ask_float("recovery_seconds (upright this long ends the alert)", default=1.5)
+        print(warn("  ⚠ posture needs a pose model (task_type: pose)."))
+
+    if rtype == "fall_detection":
+        print(ok("    Horizontal (torso within 35 deg of flat, or box wider than tall) for confirm_seconds = fall."))
+        rule["confirm_seconds"] = ask_float("confirm_seconds", default=1.5)
+        rule["grace_seconds"] = ask_float("grace_seconds (missed frames tolerated while confirming)", default=0.75)
+        rule["recovery_seconds"] = ask_float("recovery_seconds (upright this long ends the alert)", default=3.0)
+        print(warn("  ⚠ fall_detection needs a pose model (task_type: pose)."))
+
+    if rtype in ("posture", "fall_detection"):
+        zone = input("  zone_id (Enter = whole frame): ").strip()
+        if zone:
+            rule["zone_id"] = zone
+            ask_zone_anchor(rule)
+
+    if rtype == "object_fallen":
+        print(ok("    orange_red = box shape AND the axis of the orange/red pixels must agree (traffic cones)"))
+        print(ok("    none       = box shape alone (wider than tall by fallen_ratio)"))
+        rule["color_check"] = ask("color_check", default="orange_red", choices=COLOR_CHECKS)
+        rule["confirm_seconds"] = ask_float("confirm_seconds (lying this long = fallen)", default=0.6)
+        rule["recovery_seconds"] = ask_float("recovery_seconds (upright this long ends the alert)", default=2.0)
+
+    if rtype == "line_crossing":
+        print(warn("  ⚠ line_crossing writes Passages (vehicle logbook), not alerts; draw a 3-point Gate Line."))
 
     if rtype == "speed_violation":
         rule["min_track_frames"] = ask_int("min_track_frames (samples before judging speed)", default=2)
@@ -348,10 +470,15 @@ def _one_rule_v3(labels: list[str], index: int, pose_mode: bool = False) -> dict
         print(warn("  ⚠ Pose rules require a YOLOv8-pose ONNX model (task_type: pose)."))
         print(warn("    Draw the zone polygon in the dashboard before testing."))
 
+    if rtype != "line_crossing":
+        ask_episode(rule)
+
     rule["category"]         = ask("category", default="safety")
     rule["severity"]         = ask("severity", default="high", choices=VALID_SEVERITIES)
     rule["cooldown_seconds"] = int(ask_float("cooldown_seconds", default=30))
-    default_msg = f"{rule.get('label', rtype)} on camera {{camera}} ({{stream_key}})"
+    subject = rule.get("label", rtype)
+    subject = rtype if isinstance(subject, list) else subject
+    default_msg = f"{subject} on camera {{camera}} ({{stream_key}})"
     rule["message"]    = ask("message  ({camera} {stream_key} {label} {model})", default=default_msg)
     alert_name = ask_optional("alert_name (dashboard display name, e.g. 'Zone Violation', 'Worker Gathering')")
     if alert_name:
@@ -369,7 +496,8 @@ def alert_wizard_v3(labels: list[str], pose_mode: bool = False) -> list[dict]:
         print(f"  speed_violation also needs a per-camera homography calibration.")
         print(f"  (suspended_load / line_of_fire are cross-model — use --task-type scene.)")
     else:
-        print(ok("  Pose rule types: keypoint_zone_violation  handrail_contact  stair_descent_violation"))
+        print(ok("  Pose rule types: keypoint_zone_violation  handrail_contact  stair_descent_violation"
+                 "  posture  fall_detection"))
         print(warn("  Pose rules need a YOLOv8-pose ONNX model and zones drawn in the dashboard."))
     print()
 
@@ -727,7 +855,8 @@ def main() -> int:
     if is_pose:
         schema = 3
         print(f"  Schema forced to: {ok('3')}  (pose rules are v3-only)")
-        print(ok("  Available pose rule types: keypoint_zone_violation  handrail_contact  stair_descent_violation"))
+        print(ok("  Available pose rule types: keypoint_zone_violation  handrail_contact  stair_descent_violation"
+                 "  posture  fall_detection"))
         print(warn("  Draw zone polygons in the dashboard before testing — zone_id must match exactly."))
     else:
         print("  1 = flat alert_labels   2 = presence/absence rules   3 = zones/dwell/gathering")
